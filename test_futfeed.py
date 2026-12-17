@@ -116,6 +116,46 @@ check("8j. 伺服器端沒設帳密 → 一律 False(漏設定要擋住,不是�
       and not ff.check_basic(mk("a", "b"), "going", "")
       and not ff.check_basic(mk("a", "b"), "", "pw"))
 
+
+# ── 推送請求的標頭 ────────────────────────────────────────────
+# Cloudflare 的 Browser Integrity Check 用 403 + error code 1010 擋掉
+# User-Agent 是 Python-urllib/* 的請求。它是邊緣擋的,連 Worker 都進不去,
+# 所以錯誤看起來像權限問題而不是 UA 問題,查起來很花時間。實際踩過。
+import urllib.request as _ur
+
+_captured = []
+
+
+def _fake_urlopen(req, timeout=None):
+    _captured.append(req)
+
+    class R:
+        def read(self): return b"ok"
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    return R()
+
+
+_real_urlopen, _ur.urlopen = _ur.urlopen, _fake_urlopen
+try:
+    f = ff.Feed()
+    ff.PUSH_URL = "https://example.invalid/api/push"
+    ff.WEB_USER, ff.WEB_PASSWORD = "u", "p"
+    f._push()
+finally:
+    _ur.urlopen = _real_urlopen
+
+check("推送請求有帶 User-Agent(不帶會被 Cloudflare 以 403/1010 擋掉)",
+      bool(_captured) and _captured[0].get_header("User-agent"),
+      _captured[0].headers if _captured else None)
+check("User-Agent 不是 Python-urllib",
+      bool(_captured) and "Python-urllib" not in
+      str(_captured[0].get_header("User-agent")),
+      _captured[0].get_header("User-agent") if _captured else None)
+check("推送請求有帶 Basic auth",
+      bool(_captured) and str(_captured[0].get_header("Authorization",
+                                                      "")).startswith("Basic "))
+
 print()
 if fails:
     print(f"❌ {len(fails)} 項失敗:{fails}")

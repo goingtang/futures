@@ -96,6 +96,13 @@ PUSH_URL = os.environ.get("FUTARB_PUSH_URL", "").strip()
 # 想省額度就設 2(=60 秒)。
 PUSH_EVERY = int(os.environ.get("FUTARB_PUSH_EVERY", "1"))
 
+# Cloudflare 的 Browser Integrity Check 會用 403 + error code 1010 擋掉
+# User-Agent 是 Python-urllib/* 的請求 —— 那是邊緣擋的,連 Worker 都進不去,
+# 所以看起來不像帳密錯(401),而是一個難以對應到原因的 403。
+# 實測:Python-urllib/3.11 → 403/1010;curl/8.5.0 與下面這個 → 401(有進到 Worker)。
+# 用一般性的名稱,不要放任何個人或專案識別資訊。
+USER_AGENT = os.environ.get("FUTARB_USER_AGENT", "futarb-engine/1.0")
+
 # 收盤後自動停止。預設 13:35(13:30 收盤 + 5 分鐘緩衝)。
 # 為什麼要停:不停的話收盤後每 30 秒照樣輪詢、照樣推送,於是晚上十點
 # 手機上還是顯示綠色的「即時,45 秒前」—— 那是收盤值,不是即時。
@@ -425,7 +432,8 @@ class Feed:
         req = urllib.request.Request(
             PUSH_URL, data=body, method="POST",
             headers={"Content-Type": "application/json; charset=utf-8",
-                     "Authorization": f"Basic {token}"})
+                     "Authorization": f"Basic {token}",
+                     "User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 r.read()
@@ -620,7 +628,8 @@ def pushtest():
         f"{WEB_USER}:{WEB_PASSWORD}".encode("utf-8")).decode()
     try:
         req = urllib.request.Request(
-            url, headers={"Authorization": f"Basic {token}"})
+            url, headers={"Authorization": f"Basic {token}",
+                          "User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=30) as r:
             got = json.loads(r.read().decode("utf-8"))
     except Exception as e:
