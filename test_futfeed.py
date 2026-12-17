@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""futfeed 的純函式測試(不連線)。"""
+import datetime as dt
+import math
+import sys
+
+import futfeed as ff
+
+fails = []
+
+
+def check(name, ok, got=None):
+    print(("✅ " if ok else "❌ ") + name + ("" if ok else f"  → {got!r}"))
+    if not ok:
+        fails.append(name)
+
+
+T = dt.date(2026, 12, 16)
+UNI = {
+    "CDFA7": {"code": "CDFA7", "underlying_code": "2330", "name": "台積電期貨 202701",
+              "lot_size": 2000, "is_mini": False, "days": 35,
+              "delivery_date": "2027-01-20"},
+    "QFFA7": {"code": "QFFA7", "underlying_code": "2330", "name": "小型台積電期貨 202701",
+              "lot_size": 100, "is_mini": True, "days": 35,
+              "delivery_date": "2027-01-20"},
+    "CCFA7": {"code": "CCFA7", "underlying_code": "2303", "name": "聯電期貨 202701",
+              "lot_size": 2000, "is_mini": False, "days": 35,
+              "delivery_date": "2027-01-20"},
+}
+
+# ---- 1. 有分數的排前面,資料不足的排後面 ----
+fut_q = {
+    "CDFA7": {"price": 2030.0, "bid": 2029.0, "ask": 2031.0, "volume": 900},
+    "QFFA7": {"price": 2030.0, "bid": 2025.0, "ask": 2035.0, "volume": 5},
+    "CCFA7": {"price": 60.0, "bid": None, "ask": None, "volume": 0},
+}
+spot_q = {
+    "2330": {"price": 2020.0, "bid": 2019.0, "ask": 2020.0, "volume": 36145},
+    "2303": {"price": 59.9, "bid": 59.8, "ask": 59.9, "volume": 10000},
+}
+rows = ff.analyse_round(UNI, fut_q, spot_q, today=T)
+check("1. 三檔都算出來", len(rows) == 3, len(rows))
+scored = [r for r in rows if r["score"] is not None]
+check("1b. 沒有五檔的那檔分數為 None", len(scored) == 2, [r["score"] for r in rows])
+check("1c. 分數 None 的排在最後",
+      rows[-1]["score"] is None and rows[0]["score"] is not None,
+      [(r["fut_code"], r["score"]) for r in rows])
+
+# ---- 2. 標準與小型分別列出,口數不同 ----
+by = {r["fut_code"]: r for r in rows}
+check("2. 小型股期 lot_size=100、標準 2000",
+      by["QFFA7"]["lot_size"] == 100 and by["CDFA7"]["lot_size"] == 2000)
+
+# ---- 3. 現股那腿缺報價時不可當成價差 0 ----
+rows2 = ff.analyse_round(UNI, fut_q, {}, today=T)
+check("3. 現股全缺 → 每一列的淨價差都是 None",
+      all((r["legs"]["sell_fut"] or {}).get("net") is None for r in rows2),
+      [(r["fut_code"], r["legs"]["sell_fut"]["net"]) for r in rows2])
+
+# ---- 4. 兩腿都沒有報價的合約直接不列 ----
+rows3 = ff.analyse_round({"ZZZA7": dict(UNI["CDFA7"], code="ZZZA7",
+                                        underlying_code="9999")}, {}, {}, today=T)
+check("4. 兩腿皆無報價 → 不列入(不是列一列全空的)", rows3 == [], rows3)
+
+# ---- 5. NaN / inf 不可進 JSON ----
+c = ff._clean({"a": float("nan"), "b": float("inf"), "c": 1.5,
+               "d": [float("nan"), 2], "e": dt.date(2026, 12, 16)})
+check("5. NaN/inf → None,日期 → 字串",
+      c["a"] is None and c["b"] is None and c["c"] == 1.5
+      and c["d"] == [None, 2] and c["e"] == "2026-12-16", c)
+
+# ---- 6. 報價欄位:0 要當成「沒有」而不是價格 0 ----
+class S:
+    code = "CDFA7"; close = 2030.0; buy_price = 0.0; sell_price = 2031.0
+    buy_volume = 0.0; sell_volume = 10; total_volume = 900
+    yesterday_volume = 1165.0; change_rate = 0.5; high = 2040.0; low = 2000.0
+
+
+q = ff._q(S())
+check("6. buy_price=0 → bid 是 None(不是 0 元)",
+      q["bid"] is None and q["ask"] == 2031.0, q)
+
+# ---- 7. 合約清單過期必須重建(結算價每日變動)----
+import datetime as _dt, json, tempfile, pathlib
+tmp = pathlib.Path(tempfile.mkdtemp()) / "u.json"
+uni = {"CDFA7": dict(UNI["CDFA7"], reference=2007.0)}
+ff.save_universe(uni, tmp)
+same = ff.load_universe(tmp, today=_dt.date.today())
+check("7. 今天建的 → 讀得回來", same is not None and "CDFA7" in same, same)
+check("7b. 讀回來的不含 _built 這個內部欄位",
+      same is not None and "_built" not in same, list(same or []))
+stale = ff.load_universe(tmp, today=_dt.date.today() + _dt.timedelta(days=1))
+check("7c. 不是今天建的 → 回 None 強迫重建(否則結算價是昨天的)",
+      stale is None, stale)
+
+# ---- 8. 本機伺服器的帳號密碼(和 web/worker.js 同一套規則)----
+import base64 as _b64
+mk = lambda u, p: "Basic " + _b64.b64encode(f"{u}:{p}".encode()).decode()
+
+check("8. 帳密正確 → True", ff.check_basic(mk("going", "pw"), "going", "pw"))
+check("8b. 密碼錯 → False", not ff.check_basic(mk("going", "x"), "going", "pw"))
+check("8c. 帳號錯 → False", not ff.check_basic(mk("x", "pw"), "going", "pw"))
+check("8d. 沒有標頭 → False", not ff.check_basic(None, "going", "pw"))
+check("8e. 不是 Basic → False", not ff.check_basic("Bearer abc", "going", "pw"))
+check("8f. 壞掉的 base64 → False", not ff.check_basic("Basic !!!", "going", "pw"))
+check("8g. 沒有冒號 → False",
+      not ff.check_basic("Basic " + _b64.b64encode(b"nocolon").decode(), "going", "pw"))
+check("8h. 密碼含冒號 → 仍可通過",
+      ff.check_basic(mk("going", "a:b:c"), "going", "a:b:c"))
+check("8i. UTF-8 帳密 → 可通過", ff.check_basic(mk("使用者", "密碼1"), "使用者", "密碼1"))
+
+# 這一項最重要:設定漏掉時要進不去,不是全部放行
+check("8j. 伺服器端沒設帳密 → 一律 False(漏設定要擋住,不是放行)",
+      not ff.check_basic(mk("a", "b"), "", "")
+      and not ff.check_basic(mk("a", "b"), "going", "")
+      and not ff.check_basic(mk("a", "b"), "", "pw"))
+
+print()
+if fails:
+    print(f"❌ {len(fails)} 項失敗:{fails}")
+    sys.exit(1)
+print("✅ 全部通過")

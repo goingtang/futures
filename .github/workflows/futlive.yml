@@ -1,0 +1,101 @@
+name: 盤中即時價差引擎
+
+# 由 Claude 排程在台北 08:40 觸發(workflow_dispatch 是秒開的)。
+#
+# 為什麼不用 GitHub 的 cron:這個 repo 實測排程延遲 1.6~20.8 小時,
+# 連續十個交易日沒有一次準時。盤中工具晚開就等於沒開 —— 外盤佔比
+# 與大單是從開盤逐筆累積的,晚開就永久少掉前面那一段。
+#
+# 為什麼獨立一個 workflow 檔:orb.yml 的 concurrency group 是
+# orb-screener,這支要跑近五小時,放進去會把 14:30 的 collect 卡在
+# 後面排隊。各走各的 group 就不會互相擋。
+on:
+  workflow_dispatch:
+    inputs:
+      stop_after:
+        description: '幾點之後停止(台北時間,HH:MM)'
+        required: false
+        default: '13:35'
+      poll_sec:
+        description: '幾秒抓一輪'
+        required: false
+        default: '30'
+
+concurrency:
+  group: futlive
+  cancel-in-progress: true   # 重複觸發就換成新的,不要兩個引擎搶同一個 Shioaji 連線
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    # 09:00–13:35 是 4 小時 35 分。給到 5 小時 30 分當上限 ——
+    # Actions 單一 job 硬上限是 6 小時,留一點餘裕但不要留到滿,
+    # 卡住的話每分鐘都在燒錢。
+    timeout-minutes: 330
+    env:
+      TZ: Asia/Taipei
+      PYTHONUNBUFFERED: '1'
+      SHIOAJI_API_KEY:    ${{ secrets.SHIOAJI_API_KEY }}
+      SHIOAJI_SECRET_KEY: ${{ secrets.SHIOAJI_SECRET_KEY }}
+      SHIOAJI_SIMULATION: ${{ vars.SHIOAJI_SIMULATION || 'True' }}
+      # 推到網站要用和網站同一組帳密(Cloudflare Worker 的 Basic auth)。
+      WEB_USER:           ${{ secrets.WEB_USER }}
+      WEB_PASSWORD:       ${{ secrets.WEB_PASSWORD }}
+      FUTARB_PUSH_URL:    ${{ vars.FUTARB_PUSH_URL || 'https://shioaji.trade/api/push' }}
+      FUTARB_STOP_AFTER:  ${{ github.event.inputs.stop_after || '13:35' }}
+      FUTARB_POLL_SEC:    ${{ github.event.inputs.poll_sec || '30' }}
+      # Shioaji 一天 500 MB。這支跑一整個上午,不可以把額度吃光讓
+      # 14:30 的 collect 沒資料可抓 —— collect 是主要的資料管線,
+      # 盤中價差只是工具。剩餘低於這個數字,引擎就停止輪詢。
+      FUTARB_QUOTA_RESERVE_MB: ${{ vars.FUTARB_QUOTA_RESERVE_MB || '250' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 檢查必要的 secrets
+        run: |
+          miss=""
+          [ -n "$SHIOAJI_API_KEY" ]    || miss="$miss SHIOAJI_API_KEY"
+          [ -n "$SHIOAJI_SECRET_KEY" ] || miss="$miss SHIOAJI_SECRET_KEY"
+          [ -n "$WEB_USER" ]           || miss="$miss WEB_USER"
+          [ -n "$WEB_PASSWORD" ]       || miss="$miss WEB_PASSWORD"
+          if [ -n "$miss" ]; then
+            echo "::error::缺少 secrets:$miss"
+            echo "請到 Settings → Secrets and variables → Actions 設定。"
+            echo "WEB_USER / WEB_PASSWORD 要和網站登入的那一組一樣,"
+            echo "否則推送端點會回 401。"
+            exit 1
+          fi
+          echo "✅ secrets 齊了"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: 安裝依賴
+        run: pip install -r requirements.txt
+
+      - name: 輪詢並推送
+        run: python futfeed.py pushloop
+
+      - name: 確認網站真的收到了
+        if: success()
+        run: |
+          # 自己說「推送成功」不算數,從外面讀回來才算。
+          # 驗證網址從推送網址推導,不要再寫死一次 —— 兩個地方各寫一份
+          # 遲早會不一致,然後這一步會去驗一個沒人在推的網站。
+          url="${FUTARB_PUSH_URL%/api/push}/futarb_live.json"
+          echo "讀回 $url"
+          code=$(curl -s -o /tmp/live.json -w '%{http_code}' \
+                 -u "$WEB_USER:$WEB_PASSWORD" "$url")
+          echo "GET /futarb_live.json → $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::網站上讀不到推上去的資料(HTTP $code)"; exit 1
+          fi
+          python - <<'EOF'
+          import json
+          d = json.load(open("/tmp/live.json"))
+          print(f"擷取於 {d.get('ts')},第 {d.get('rounds')} 輪,{len(d.get('rows') or [])} 檔")
+          print(f"現股開盤中:{d.get('spot_live')}  已停止:{d.get('stopped')}")
+          assert d.get("rows"), "資料裡沒有任何合約"
+          EOF

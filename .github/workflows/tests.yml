@@ -1,0 +1,26 @@
+name: 測試
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: 跑全部測試
+        run: |
+          # 逐支跑並累計,不要第一支失敗就停。
+          fail=0
+          for t in test_*.py; do
+            echo "::group::$t"
+            if python "$t"; then echo "OK $t"; else echo "FAIL $t"; fail=1; fi
+            echo "::endgroup::"
+          done
+          exit $fail
