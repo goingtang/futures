@@ -156,6 +156,45 @@ check("推送請求有帶 Basic auth",
       bool(_captured) and str(_captured[0].get_header("Authorization",
                                                       "")).startswith("Basic "))
 
+
+# ── 收盤後那一份一定要標記成「已停止」 ──────────────────────
+# 不然 13:35 送出去的收盤值會被頁面掛上綠色的「即時」,晚上十點
+# 手機上還顯示「即時・45 秒前」。旗標與推送的先後順序錯過一次。
+import json as _json
+import threading as _th
+
+_sent = []
+
+
+def _capture(req, timeout=None):
+    _sent.append(_json.loads(req.data.decode()))
+
+    class R:
+        def read(self): return b"ok"
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    return R()
+
+
+_real2, _ur.urlopen = _ur.urlopen, _capture
+_old_stop = ff.STOP_AFTER
+try:
+    ff.STOP_AFTER = "00:00"          # 一定已過
+    ff.PUSH_URL = "https://example.invalid/api/push"
+    ff.WEB_USER, ff.WEB_PASSWORD = "u", "p"
+    g = ff.Feed()
+    g._round = lambda: None          # 不連線
+    t = _th.Thread(target=g._loop)
+    t.start()
+    t.join(5)
+finally:
+    _ur.urlopen = _real2
+    ff.STOP_AFTER = _old_stop
+
+check("收盤停止時最後送出去的那一份 stopped=True",
+      bool(_sent) and _sent[-1].get("stopped") is True,
+      _sent[-1].get("stopped") if _sent else "(沒推)")
+
 print()
 if fails:
     print(f"❌ {len(fails)} 項失敗:{fails}")

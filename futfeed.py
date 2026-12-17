@@ -351,12 +351,15 @@ class Feed:
                 self.error = f"{type(e).__name__}: {e}"
                 print(f"❌ 這一輪失敗:{self.error}", flush=True)
             if past_stop_time():
-                # 最後再推一次,讓頁面停在收盤的那一份,而不是停在
-                # 最後一次推送(可能是幾十秒前)的那一份。
-                self._push()
+                # 先立旗標再推 —— 順序反過來的話,最後送上去的那一份
+                # stopped 還是 False,頁面會把收盤值掛上綠色的「即時」。
+                # 這整段的用意就是不要讓它說謊,順序錯了就白做。
                 self.stopped = True
                 self.error = (f"已過 {STOP_AFTER},收盤後停止輪詢。"
                               f"畫面上是收盤值,不是即時。")
+                # 最後再推一次,讓頁面停在收盤的那一份,而不是停在
+                # 最後一次推送(可能是幾十秒前)的那一份。
+                self._push()
                 print(f"\n🔚 {self.error}", flush=True)
                 print(f"   這一節共 {self.rounds} 輪"
                       + (f",推送成功 {self.push_ok} 次" if PUSH_URL else "")
