@@ -1,0 +1,75 @@
+name: 檢查網站上的即時資料
+
+# 盤中確認網站真的收到資料用的。
+#
+# 為什麼需要這支:GitHub 的 job log 要等 job 結束才讀得到,而引擎要跑到
+# 13:35 —— 盤中想知道「現在網站上有沒有東西」,從外面讀回來是唯一的辦法,
+# 而那需要帳密。這支用 secrets 讀,只印出時間戳與檔數,不印任何報價內容。
+#
+# 獨立的 concurrency group:絕對不能和 futlive 同一組,
+# 那支設了 cancel-in-progress,共用的話一跑這個就會把盤中引擎砍掉。
+on:
+  workflow_dispatch:
+    inputs:
+      max_age_sec:
+        description: '資料超過幾秒就算過期'
+        required: false
+        default: '180'
+
+concurrency:
+  group: livecheck
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TZ: Asia/Taipei
+      WEB_USER:        ${{ secrets.WEB_USER }}
+      WEB_PASSWORD:    ${{ secrets.WEB_PASSWORD }}
+      FUTARB_PUSH_URL: ${{ vars.FUTARB_PUSH_URL || 'https://shioaji.trade/api/push' }}
+      MAX_AGE:         ${{ github.event.inputs.max_age_sec || '180' }}
+    steps:
+      - name: 讀回網站上的即時資料
+        run: |
+          [ -n "$WEB_USER" ] && [ -n "$WEB_PASSWORD" ] || {
+            echo "::error::缺少 WEB_USER / WEB_PASSWORD"; exit 1; }
+          url="${FUTARB_PUSH_URL%/api/push}/futarb_live.json"
+          echo "讀回 $url"
+          code=$(curl -s -o /tmp/live.json -w '%{http_code}' \
+                 -A 'futarb-livecheck/1.0' -u "$WEB_USER:$WEB_PASSWORD" "$url")
+          echo "HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::網站上沒有即時資料(HTTP $code)。404 代表引擎從來沒推成功過。"
+            exit 1
+          fi
+          python3 - <<'EOF'
+          import datetime as dt, json, os, sys
+          d = json.load(open("/tmp/live.json"))
+          rows = d.get("rows") or []
+          quoted = sum(1 for r in rows if r.get("fut_bid") or r.get("fut_ask"))
+          ts = d.get("ts_full")
+          age = None
+          if ts:
+              t = dt.datetime.fromisoformat(ts)
+              now = dt.datetime.now(t.tzinfo) if t.tzinfo else dt.datetime.now()
+              age = (now - t).total_seconds()
+          print(f"擷取於      {d.get('ts')}" + (f"({age:.0f} 秒前)" if age is not None else ""))
+          print(f"第幾輪      {d.get('rounds')}")
+          print(f"合約 / 有報價 {len(rows)} / {quoted}")
+          print(f"現股開盤中  {d.get('spot_live')}")
+          print(f"已停止      {d.get('stopped')}")
+          print(f"配額剩餘    {d.get('remain_mb')} MB")
+          bad = []
+          limit = float(os.environ.get("MAX_AGE", "180"))
+          if age is not None and age > limit:
+              bad.append(f"資料是 {age:.0f} 秒前的,超過 {limit:.0f} 秒 —— 引擎可能停了")
+          if not rows:
+              bad.append("一檔合約都沒有")
+          if d.get("spot_live") and quoted == 0:
+              bad.append("現股開盤中但一檔報價都沒有")
+          for b in bad:
+              print(f"::error::{b}")
+          sys.exit(1 if bad else 0)
+          EOF
