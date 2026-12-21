@@ -1,15 +1,27 @@
 name: 盤中即時價差引擎
 
-# 由 Claude 排程在台北 08:40 觸發(workflow_dispatch 是秒開的)。
+# 兩條啟動路徑,刻意重複:
 #
-# 為什麼不用 GitHub 的 cron:這個 repo 實測排程延遲 1.6~20.8 小時,
-# 連續十個交易日沒有一次準時。盤中工具晚開就等於沒開 —— 外盤佔比
-# 與大單是從開盤逐筆累積的,晚開就永久少掉前面那一段。
+#   1. Claude 排程在台北 08:40 打 workflow_dispatch(秒開)。
+#   2. 這裡的 GitHub cron,台北 08:35。
+#
+# 為什麼要兩條:兩邊都不可靠,但不是同時不可靠。GitHub 的 cron 實測
+# 延遲 1.6~20.8 小時;而 2026-12-21 那天 Claude 排程的通知晚了
+# 7 小時 26 分才送達,引擎整天沒有啟動,使用者盤中打開是空的。
+# 把唯一的啟動路徑押在任何單一機制上都會重演這件事。
+# 晚開仍然會少掉開盤那一段(外盤佔比與大單是逐筆累積的),
+# 但晚開遠好過整天沒有。
+#
+# 兩條路徑撞在一起時由下面的 guard 處理:先起來的活著,後來的直接結束。
+# 不要用 concurrency 的 cancel-in-progress —— 那會讓遲到的 cron
+# 把一個跑得好好的引擎砍掉重來。
 #
 # 為什麼獨立一個 workflow 檔:orb.yml 的 concurrency group 是
 # orb-screener,這支要跑近五小時,放進去會把 14:30 的 collect 卡在
 # 後面排隊。各走各的 group 就不會互相擋。
 on:
+  schedule:
+    - cron: '35 0 * * 1-5'      # 00:35 UTC = 08:35 台北(備援,會延遲)
   workflow_dispatch:
     inputs:
       stop_after:
@@ -21,9 +33,12 @@ on:
         required: false
         default: '30'
 
-concurrency:
-  group: futlive
-  cancel-in-progress: true   # 重複觸發就換成新的,不要兩個引擎搶同一個 Shioaji 連線
+# 不設 concurrency。cancel-in-progress 會讓遲到的 cron 砍掉正在跑的引擎;
+# cancel-in-progress: false 則會讓它排隊到 13:35 之後才起來。兩種都不對,
+# 所以改用下面那道 guard:只有「比我早開始的同一支 workflow」才讓我退讓。
+
+permissions:
+  actions: read               # guard 要查有沒有別的 run 在跑
 
 jobs:
   live:
@@ -49,9 +64,30 @@ jobs:
       # 盤中價差只是工具。剩餘低於這個數字,引擎就停止輪詢。
       FUTARB_QUOTA_RESERVE_MB: ${{ vars.FUTARB_QUOTA_RESERVE_MB || '250' }}
     steps:
+      - name: 已經有引擎在跑就不要再開一個
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 比較 run_number 而不是「有沒有別人」—— 兩條路徑幾乎同時啟動時,
+          # 如果雙方都看到對方就會雙雙退場,那天一樣沒有資料。
+          # 只對「編號比我小」的退讓,保證恰好留下最早的那一個。
+          me=${{ github.run_number }}
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=in_progress&per_page=100" \
+                --jq "[.workflow_runs[]
+                       | select(.path == \".github/workflows/futlive.yml\")
+                       | select(.run_number < $me)] | length")
+          echo "我是 #$me,比我早且還在跑的有 $n 個"
+          if [ "${n:-0}" -gt 0 ]; then
+            echo "::notice::已經有引擎在跑(#$me 退讓),這次不啟動。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
 
       - name: 檢查必要的 secrets
+        if: steps.guard.outputs.skip != 'true'
         run: |
           miss=""
           [ -n "$SHIOAJI_API_KEY" ]    || miss="$miss SHIOAJI_API_KEY"
@@ -68,18 +104,21 @@ jobs:
           echo "✅ secrets 齊了"
 
       - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
         with:
           python-version: '3.11'
           cache: pip
 
       - name: 安裝依賴
+        if: steps.guard.outputs.skip != 'true'
         run: pip install -r requirements.txt
 
       - name: 輪詢並推送
+        if: steps.guard.outputs.skip != 'true'
         run: python futfeed.py pushloop
 
       - name: 確認網站真的收到了
-        if: success()
+        if: success() && steps.guard.outputs.skip != 'true'
         run: |
           # 自己說「推送成功」不算數,從外面讀回來才算。
           # 驗證網址從推送網址推導,不要再寫死一次 —— 兩個地方各寫一份
