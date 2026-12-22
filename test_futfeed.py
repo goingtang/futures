@@ -195,6 +195,33 @@ check("收盤停止時最後送出去的那一份 stopped=True",
       bool(_sent) and _sent[-1].get("stopped") is True,
       _sent[-1].get("stopped") if _sent else "(沒推)")
 
+
+# ── 收盤後不可以啟動 ────────────────────────────────────────
+# 遲到的排程在收盤後把引擎叫起來,那一輪會把當天真正的收盤值
+# 換成一份盤後的期貨單邊報價(現股沒開,兩腿只有一腿在動)。
+# 2026-12-22 實際發生:GitHub cron 延遲 6 小時 24 分,14:59 起來蓋掉了。
+import contextlib as _ctx
+import io as _io
+
+_logged_in = []
+_old = (ff.STOP_AFTER, ff.PUSH_URL, ff.WEB_USER, ff.WEB_PASSWORD)
+_real_start = ff._feed.start
+try:
+    ff.STOP_AFTER = "00:00"          # 一定已過
+    ff.PUSH_URL = "https://example.invalid/api/push"
+    ff.WEB_USER, ff.WEB_PASSWORD = "u", "p"
+    ff._feed.start = lambda: _logged_in.append(1)
+    _buf = _io.StringIO()
+    with _ctx.redirect_stdout(_buf):
+        ff.pushloop()
+    _out = _buf.getvalue()
+finally:
+    ff._feed.start = _real_start
+    ff.STOP_AFTER, ff.PUSH_URL, ff.WEB_USER, ff.WEB_PASSWORD = _old
+
+check("已過收盤時間 → pushloop 不登入、不推送", not _logged_in, _logged_in)
+check("並且說明原因(會蓋掉當天收盤值)", "不啟動" in _out, _out[:80])
+
 print()
 if fails:
     print(f"❌ {len(fails)} 項失敗:{fails}")

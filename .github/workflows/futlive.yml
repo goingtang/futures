@@ -83,6 +83,16 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
+          # 遲到太久的排程不要啟動。引擎過了收盤會「跑一輪再停」,
+          # 那一輪會把 13:35 的真正收盤值換成一份盤後的期貨單邊報價
+          # (現股沒開,兩腿只有一腿在動)。
+          # 2026-12-22 實際發生:cron 延遲 6 小時 24 分,14:59 起來蓋掉了當天收盤值。
+          now=$(date +%H:%M)
+          if [ "$now" ">" "$FUTARB_STOP_AFTER" ]; then
+            echo "::notice::現在 $now 已過 $FUTARB_STOP_AFTER,這次不啟動。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
         if: steps.guard.outputs.skip != 'true'
 
