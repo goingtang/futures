@@ -222,6 +222,54 @@ finally:
 check("已過收盤時間 → pushloop 不登入、不推送", not _logged_in, _logged_in)
 check("並且說明原因(會蓋掉當天收盤值)", "不啟動" in _out, _out[:80])
 
+
+# ── 收盤那一次推送不可以被砍掉 ──────────────────────────────
+# stopped 旗標是在最後那次 _push() **之前** 立起來的(故意的:送出去的
+# 那一份必須已經標成收盤值)。但輪詢執行緒是 daemon —— 呼叫端一看到
+# 旗標就返回的話,主執行緒結束,那次推送會被當場砍掉。
+# 2026-12-23 真的掉了:頁面停在 13:35:20 卻標著「已停止:False」,
+# 而前一天同樣的程式碼剛好推完,看起來完全正常。
+import threading as _th2
+import time as _t2
+
+_sent2 = []
+
+
+def _slow_push(req, timeout=None):
+    _t2.sleep(0.5)                       # 慢一點,把競態放大
+    _sent2.append(_json.loads(req.data.decode()))
+
+    class R:
+        def read(self): return b"ok"
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    return R()
+
+
+_r3, _ur.urlopen = _ur.urlopen, _slow_push
+_old3 = (ff.STOP_AFTER, ff.PUSH_URL, ff.WEB_USER, ff.WEB_PASSWORD)
+try:
+    ff.STOP_AFTER = "00:00"
+    ff.PUSH_URL = "https://example.invalid/api/push"
+    ff.WEB_USER, ff.WEB_PASSWORD = "u", "p"
+    g2 = ff.Feed()
+    g2._round = lambda: None
+    g2.thread = _th2.Thread(target=g2._loop, daemon=True)
+    g2.thread.start()
+    while not g2.stopped:                # 呼叫端的觀察迴圈
+        _t2.sleep(0.02)
+    _at_flag = len(_sent2)               # 旗標翻起來的當下
+    _joined = g2.join(timeout=5)
+finally:
+    _ur.urlopen = _r3
+    ff.STOP_AFTER, ff.PUSH_URL, ff.WEB_USER, ff.WEB_PASSWORD = _old3
+
+check("旗標翻起來時收盤那一份還沒送完(競態確實存在)", _at_flag == 0, _at_flag)
+check("join() 之後才真的送完", _joined and len(_sent2) == 1, len(_sent2))
+check("而且送出去的那一份標記 stopped=True",
+      bool(_sent2) and _sent2[-1].get("stopped") is True,
+      _sent2[-1].get("stopped") if _sent2 else None)
+
 print()
 if fails:
     print(f"❌ {len(fails)} 項失敗:{fails}")

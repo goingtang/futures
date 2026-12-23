@@ -305,6 +305,7 @@ class Feed:
         self.error = None
         self.empty_streak = 0
         self.stopped = False
+        self.thread = None
         self.lock = threading.Lock()
 
     # ---- 配額 ----
@@ -340,7 +341,26 @@ class Feed:
             self.uni, sk = build_universe(self.api)
             save_universe(self.uni)
             print(f"  {len(self.uni)} 檔個股期貨近月({sk})", flush=True)
-        threading.Thread(target=self._loop, daemon=True).start()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def join(self, timeout=60):
+        """等輪詢執行緒真的做完。
+
+        stopped 旗標是在最後那次 _push() **之前** 立起來的(故意的:
+        送出去的那一份必須已經標記成收盤值)。所以旗標翻了不代表收完了
+        —— 輪詢執行緒是 daemon,主執行緒一返回,程序就結束,那次推送會
+        被當場砍掉。2026-12-23 就這樣掉了收盤那一份:頁面停在 13:35:20
+        但標著「已停止:False」,而前一天同樣的程式碼剛好推完,看起來正常。
+        一個會看時間臉色的 bug,只能靠明確等待來關掉。
+        """
+        if self.thread is not None:
+            self.thread.join(timeout)
+            if self.thread.is_alive():
+                print(f"⚠️ 輪詢執行緒 {timeout} 秒內沒有結束,不再等了。"
+                      "收盤那一份可能沒有送出去。", flush=True)
+                return False
+        return True
 
     def _loop(self):
         while not self.stopped:
@@ -733,6 +753,7 @@ def pushloop():
                   flush=True)
             _feed.stopped = True
             break
+    _feed.join()          # 收盤那一次推送還在路上,等它
     print(f"\n🔚 {_feed.error or '已停止'}", flush=True)
     print(f"   共 {_feed.rounds} 輪,推送成功 {_feed.push_ok} 次、"
           f"失敗 {_feed.push_fail} 次。", flush=True)
@@ -793,7 +814,7 @@ def main():
         def _wait_then_close():
             while not _feed.stopped:
                 time.sleep(5)
-            time.sleep(2)
+            _feed.join()      # 不要用 sleep 猜最後那次推送做完了沒
             srv.shutdown()
         threading.Thread(target=_wait_then_close, daemon=True).start()
         try:
