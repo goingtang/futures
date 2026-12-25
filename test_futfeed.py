@@ -270,6 +270,42 @@ check("而且送出去的那一份標記 stopped=True",
       bool(_sent2) and _sent2[-1].get("stopped") is True,
       _sent2[-1].get("stopped") if _sent2 else None)
 
+
+# ── 休市偵測:看量會不會動,不是看有沒有報價 ──────────────────
+# 2026-12-25(行憲紀念日恢復放假)第一版完全沒擋住:休市時 Shioaji 回的
+# 是上一個交易日的收盤快照,買賣價都在、310 檔「有報價」,引擎照跑四小時
+# 五十五分,網站整個上午掛著綠色的「即時行情」,顯示的是昨天的價。
+# 「沒有報價」只是休市的其中一種樣子。真正分得開的是成交量會不會增加。
+
+
+def _holiday_sim(vols, rounds_needed=None):
+    """重現 pushloop 的判定邏輯。回傳 (是否判定休市, 第幾輪判定)。"""
+    n = rounds_needed or ff.HOLIDAY_ROUNDS
+    trading, vol0, vol0_round = None, None, None
+    for rnd, vol in enumerate(vols, 1):
+        if trading is not None:
+            continue
+        if vol0 is None:
+            vol0, vol0_round = vol, rnd
+        elif vol != vol0:
+            trading = True
+        elif rnd - vol0_round >= n:
+            return True, rnd
+    return False, None
+
+
+check("交易日(總量持續增加)→ 不判休市",
+      _holiday_sim([1000 * i for i in range(1, 120)])[0] is False)
+check("休市(總量凍結,但報價看起來正常)→ 判休市",
+      _holiday_sim([8_452_301] * 120)[0] is True)
+check("休市(完全沒報價,總量 0)→ 同一條規則也抓得到",
+      _holiday_sim([0] * 120)[0] is True)
+check("極冷但量在窗口內動過 → 不誤判",
+      _holiday_sim([777] * (ff.HOLIDAY_ROUNDS - 2) + [888] * 60)[0] is False)
+check("判定窗口至少 30 分鐘(誤判的代價是關掉一整天)",
+      ff.HOLIDAY_ROUNDS * ff.POLL_SEC >= 1800,
+      f"{ff.HOLIDAY_ROUNDS} 輪 × {ff.POLL_SEC} 秒")
+
 print()
 if fails:
     print(f"❌ {len(fails)} 項失敗:{fails}")

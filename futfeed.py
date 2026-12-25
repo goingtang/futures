@@ -108,8 +108,12 @@ USER_AGENT = os.environ.get("FUTARB_USER_AGENT", "futarb-engine/1.0")
 # 手機上還是顯示綠色的「即時,45 秒前」—— 那是收盤值,不是即時。
 # 順便省下整晚的 Shioaji 配額。設成空字串可停用。
 STOP_AFTER = os.environ.get("FUTARB_STOP_AFTER", "13:35").strip()
-# 開盤後連續這麼多輪都沒有任何報價就判定休市(30 秒一輪 → 20 輪 = 10 分鐘)。
-HOLIDAY_ROUNDS = int(os.environ.get("FUTARB_HOLIDAY_ROUNDS", "20"))
+# 開盤後總成交量連續這麼多輪一動也不動就判定休市(30 秒一輪 → 60 輪 = 30 分鐘)。
+#
+# 為什麼要 30 分鐘而不是 10:兩種錯的代價差很多。誤判成休市會把一整天
+# 的即時資料關掉;漏判只是多跑二十分鐘、多燒一點配額。所以寧可慢一點。
+# 全市場三百多檔的總量在開盤後三十分鐘內完全不動,實務上不可能發生。
+HOLIDAY_ROUNDS = int(os.environ.get("FUTARB_HOLIDAY_ROUNDS", "60"))
 
 
 def past_stop_time(now=None):
@@ -729,7 +733,8 @@ def pushloop():
 
     # _loop 跑在背景執行緒(和 serve 共用同一套邏輯,包含收盤自動停止)。
     # 這裡只負責等它結束,順便定期回報,讓 Actions 的 log 看得出還活著。
-    last, holiday = -1, False
+    last, holiday, trading = -1, False, None
+    vol0, vol0_round = None, None
     while not _feed.stopped:
         time.sleep(15)
         if _feed.rounds == last:
@@ -737,22 +742,45 @@ def pushloop():
         last = _feed.rounds
         rows = _feed.snapshot().get("rows") or []
         quoted = sum(1 for r in rows if r.get("fut_bid") or r.get("fut_ask"))
+        vol = sum(r.get("fut_volume") or 0 for r in rows)
         q = f",配額剩 {_feed.remain_mb:.0f} MB" if _feed.remain_mb else ""
         print(f"  第 {_feed.rounds} 輪 {_feed.ts or '—'} 有報價 {quoted} 檔"
-              f"(推送成功 {_feed.push_ok} / 失敗 {_feed.push_fail}){q}",
+              f"、總成交量 {vol:,}(推送成功 {_feed.push_ok} / 失敗 {_feed.push_fail}){q}",
               flush=True)
-        # 國定假日排程不知道,照樣會開一個跑到 13:35 的 job ——
-        # 在雲端那是五小時的帳單換一整天的空資料。開盤十分鐘後
-        # 全市場三百多檔連一個買賣報價都沒有,不是假日就是行情源掛了,
-        # 兩種都該停,不要繼續燒。
-        if (not holiday and _feed.rounds >= HOLIDAY_ROUNDS and quoted == 0
-                and dt.datetime.now().time() >= dt.time(9, 10)):
-            holiday = True
-            print(f"\n⚠️ 連續 {_feed.rounds} 輪、{len(rows)} 檔合約沒有任何買賣報價。\n"
-                  "   今天應該是休市日(或行情來源異常)。提早停止,不要空跑到 13:35。",
-                  flush=True)
-            _feed.stopped = True
-            break
+
+        # 休市偵測。
+        #
+        # 第一版只看「有沒有報價」,結果 2026-12-25(行憲紀念日恢復放假)
+        # 整天沒擋住:休市時 Shioaji 回的是上一個交易日的收盤快照,
+        # 買賣價都在,quoted 是 310 檔,看起來完全正常 —— 引擎照跑四小時
+        # 五十五分,頁面整個上午掛著綠色的「即時行情」,顯示的是昨天的價。
+        # 「沒有報價」是休市的其中一種樣子,不是唯一一種。
+        #
+        # 改看成交量會不會動。真的在交易的話,三百多檔的總量每一輪都在
+        # 往上跳;休市時那是一張凍結的快照,連一股都不會增加。
+        # 只在開盤初期判一次,確認有在交易之後就不再檢查。
+        # 盤中偶爾停頓十分鐘不該把整天的引擎關掉 —— 那是另一回事,
+        # 而且關掉的代價比留著大。
+        if trading is None and dt.datetime.now().time() >= dt.time(9, 10):
+            if vol0 is None:
+                vol0, vol0_round = vol, _feed.rounds
+            elif vol != vol0:
+                trading = True       # 量在動 = 真的在交易,之後不用再比
+            elif _feed.rounds - vol0_round >= HOLIDAY_ROUNDS:
+                # 只有一條規則:量不動。沒有報價的那種休市,量自然也是 0,
+                # 同一條就抓得到 —— 不必為它多寫一個會提早誤觸的分支。
+                trading = False
+                why = (f"總成交量 {vol:,} 從第 {vol0_round} 輪到現在"
+                       f"({_feed.rounds - vol0_round} 輪)一動也沒動"
+                       + ("、而且連一個買賣報價都沒有" if quoted == 0 else ""))
+                print(f"\n⚠️ 開盤後 {why}。\n"
+                      "   今天應該是休市日(或行情來源異常)。休市時 Shioaji 會回\n"
+                      "   上一個交易日的收盤快照 —— 報價看起來正常,但那是昨天的價,\n"
+                      "   繼續推上去等於整個上午在網站上掛假的即時行情。提早停止。",
+                      flush=True)
+                holiday = True
+                _feed.stopped = True
+                break
     _feed.join()          # 收盤那一次推送還在路上,等它
     print(f"\n🔚 {_feed.error or '已停止'}", flush=True)
     print(f"   共 {_feed.rounds} 輪,推送成功 {_feed.push_ok} 次、"
